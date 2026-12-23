@@ -1,6 +1,13 @@
 """
 EWS Risk Service — USGS-backed, drop-in replacement for EWSStub.
 
+Two parts:
+    - GET /api/v1/risk/point: a score for any point, from the USGS on request.
+      Described below.
+    - GET /api/v1/events, /api/v1/summary/hourly and /api/v1/summary/daily: the
+      earthquakes around one fixed area, collected in the background every
+      5 minutes. See collector.py.
+
 The original EWSStub returned deterministic hash-based scores. This version
 sources real earthquake data from the USGS FDSN Web Service
 (`https://earthquake.usgs.gov/fdsnws/event/1/`) and derives a risk score from
@@ -23,18 +30,24 @@ Scoring (intentionally simple; this docstring is the reference):
     - Pull the 200 largest M>=2.5 earthquakes within 300 km of the point,
       from 00:00 UTC 30 days ago (so a 30-31 day window). USGS FDSN keeps
       this fast and free.
+    - The USGS catalogue does not reach M2.5 everywhere: around West Sumatra
+      its smallest of 54 events in the 12 months to December 2026 is M4.0.
+      "No events" there means none of about M4 or more.
     - composite = clamp(0.6 * mag_factor + 0.4 * proximity_factor, 0, 1)
         mag_factor      = min(1, max_magnitude / 8.0)
         proximity_factor = min(1, 1 / (1 + min_distance_km / 50))
-    - exposure = clamp(event_count / 30, 0, 1)
+      The largest and the nearest event need not be the same one, the distance
+      is to the epicentre and depth is not used. The weights were chosen by
+      hand: this is an indicator of recent activity, not a probability.
+    - exposure = clamp(event_count / 30, 0, 1). The name is from the contract;
+      it says nothing about people or buildings.
     - vulnerability = 0.5 (placeholder; can be replaced with BNPB InaRisk data
       later when the proper layer id is identified)
     - confidence = 0.4 if no events, else min(1, 0.3 + 0.07 * event_count),
       which reaches 1.0 at 10 events. One event gives 0.37, slightly below
       the no-event value.
-    - kecamatan_code: deterministic pseudo-id from (lat, lon) until the BNPB
-      boundary layer is wired. Carries a "USGS" prefix so downstream code can
-      tell it isn't a real administrative code.
+    - kecamatan_code: null. This service has no boundary layer and does not
+      make a code up.
 
 Upstream handling:
     - USGS results are cached per point for 60 s (bounded at 1024 points).
@@ -43,18 +56,30 @@ Upstream handling:
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 import math
+import sqlite3
 import threading
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
 
-app = FastAPI(title="EWS Risk (USGS)", version="0.2.0-usgs")
+from collector import Collector, Settings, Snapshot, buckets, iso
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    collector.start()
+    yield
+    collector.stop()
+
+
+app = FastAPI(title="EWS Risk (USGS)", version="0.3.0-usgs", lifespan=_lifespan)
 log = logging.getLogger("ews_usgs")
 
 USGS_BASE = "https://earthquake.usgs.gov/fdsnws/event/1/query"
@@ -108,12 +133,6 @@ def _cache_put(key: tuple[float, float], events: list[dict]) -> None:
         _cache[key] = (now, events)
 
 
-def _hash_id(*nums: float, prefix: str = "USGS") -> str:
-    """Stable pseudo-id for kecamatan_code when no boundary lookup is wired."""
-    h = hashlib.sha256("|".join(f"{n:.4f}" for n in nums).encode()).hexdigest()
-    return prefix + h[:10].upper()
-
-
 def _score(events: list[dict], lat: float, lon: float) -> dict:
     if not events:
         return {
@@ -121,7 +140,7 @@ def _score(events: list[dict], lat: float, lon: float) -> dict:
             "confidence": 0.4,
             "exposure": 0.0,
             "vulnerability": 0.5,
-            "kecamatan_code": _hash_id(lat, lon),
+            "kecamatan_code": None,
             "assessed_at": datetime.now(UTC).isoformat(),
             "notes": [
                 (
@@ -164,7 +183,7 @@ def _score(events: list[dict], lat: float, lon: float) -> dict:
         "confidence": round(confidence, 4),
         "exposure": round(exposure, 4),
         "vulnerability": 0.5,
-        "kecamatan_code": _hash_id(lat, lon),
+        "kecamatan_code": None,
         "assessed_at": datetime.now(UTC).isoformat(),
         "notes": notes,
     }
@@ -287,6 +306,87 @@ def risk_point(
     return {"data": _score(events, lat, lon)}
 
 
+collector = Collector(Settings.from_env(RADIUS_KM, MIN_MAGNITUDE), _client, USGS_BASE, _haversine_km)
+
+
+def _snapshot() -> Snapshot:
+    """The collected events; 503 while there is nothing to answer from.
+
+    An empty list would read as "no earthquakes", so it is only given when the
+    USGS said so.
+    """
+    try:
+        snapshot = collector.snapshot()
+    except sqlite3.Error as e:
+        log.error("cannot read the event store: %r", e)
+        raise HTTPException(status_code=503, detail="earthquake store unavailable") from e
+    if snapshot.updated_at is None:
+        raise HTTPException(status_code=503, detail="no earthquake data collected yet")
+    return snapshot
+
+
+def _answer(snapshot: Snapshot, **content: object) -> dict:
+    s = collector.settings
+    return {
+        "updated_at": iso(snapshot.updated_at) if snapshot.updated_at else None,
+        "source_ok": snapshot.source_ok,
+        "source": "USGS FDSN event service",
+        "area": {
+            "lat": s.lat,
+            "lon": s.lon,
+            "radius_km": s.radius_km,
+            "min_magnitude": s.min_magnitude,
+        },
+        **content,
+    }
+
+
+@app.get("/api/v1/events")
+def list_events(hours: int = Query(720, ge=24, le=720)) -> dict:
+    """Collected earthquakes of the last hours, newest first."""
+    snapshot = _snapshot()
+    since_ms = (collector.now() - timedelta(hours=hours)).timestamp() * 1000
+    events = [
+        {k: v for k, v in e.items() if k != "time_ms"}
+        for e in snapshot.events
+        if e["time_ms"] >= since_ms
+    ]
+    return _answer(snapshot, window_hours=hours, count=len(events), events=events)
+
+
+@app.get("/api/v1/summary/hourly")
+def hourly_summary(hours: int = Query(24, ge=1, le=720)) -> dict:
+    """One entry per UTC hour, oldest first; the last one is the current hour."""
+    snapshot = _snapshot()
+    end = collector.now().replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    edges = [end - timedelta(hours=h) for h in range(hours, -1, -1)]
+    return _answer(snapshot, hours=buckets(snapshot, edges))
+
+
+@app.get("/api/v1/summary/daily")
+def daily_summary(days: int = Query(30, ge=1, le=30)) -> dict:
+    """One entry per UTC day, oldest first; the last one is today."""
+    snapshot = _snapshot()
+    end = collector.now().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    edges = [end - timedelta(days=d) for d in range(days, -1, -1)]
+    items = [{"day": b["start"][:10], **b} for b in buckets(snapshot, edges)]
+    return _answer(snapshot, days=items)
+
+
+def _collector_state() -> dict:
+    state: dict[str, object] = {"enabled": collector.settings.enabled}
+    try:
+        snapshot = collector.snapshot()
+    except sqlite3.Error:
+        return {**state, "source_ok": False, "updated_at": None, "error": "store unavailable"}
+    return {
+        **state,
+        "source_ok": snapshot.source_ok,
+        "updated_at": iso(snapshot.updated_at) if snapshot.updated_at else None,
+        "error": snapshot.error,
+    }
+
+
 @app.get("/health")
 def health() -> dict:
     return {
@@ -294,4 +394,5 @@ def health() -> dict:
         "service": "ews-usgs",
         "version": app.version,
         "uptime_seconds": int(time.time() - _started_at),
+        "collector": _collector_state(),
     }

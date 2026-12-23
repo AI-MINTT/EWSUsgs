@@ -8,3 +8,10 @@ env/
 .idea/
 .vscode/
 .DS_Store
+.env.*
+!.env.example
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# Collected events (SQLite)
+var/
